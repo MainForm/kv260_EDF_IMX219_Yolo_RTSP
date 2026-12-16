@@ -2,6 +2,7 @@
 
 AMD Kria KV260 보드용 EDF(Embedded Development Framework) Linux 빌드 및 배포 환경을 구성하는 저장소입니다. Yocto 기반 외부 소스의 버전을 고정하고, 프로젝트 전용 설정과 자동화 절차를 단계적으로 관리합니다.
 
+[IMX219 실시간 H.264 스트리밍](#imx219-실시간-h264-스트리밍) · [카메라 초기화 및 촬영 가이드](CAMERA.md)
 
 ## 프로젝트 구조
 
@@ -180,3 +181,79 @@ Docker 안내는 현재 저장소의 설정에 맞춘 절차이며, 컨테이너
 ## 보드 배포
 
 SD 카드 기록과 보드 부트 펌웨어 설정을 포함한 실제 배포 절차는 보드 검증 후 추가합니다.
+
+## IMX219 실시간 H.264 스트리밍
+
+KV260의 J9에 연결한 IMX219 영상을 VCU로 인코딩해 Windows PC에서 수신합니다.
+보드에서 확인한 설정은 1920×1080 NV12, 30 fps, H.264 CBR 4 Mbps입니다.
+**`192.168.0.100`은 예시 주소입니다.** Windows PowerShell에서 `ipconfig`를 실행해
+KV260과 연결된 이더넷 또는 Wi-Fi 어댑터의 IPv4 주소를 확인하세요.
+KV260 송신 명령의 `host=192.168.0.100`을 **실제 수신 PC 주소로 변경**하세요.
+UDP 포트는 송신과 수신 모두 `5000`을 사용합니다.
+
+### 1. KV260에서 카메라와 인코더 준비
+
+VCU가 포함된 PL을 로드한 뒤 다른 카메라 앱을 종료하고 실행합니다.
+`imx219-init.sh`는 인자를 생략하면 640×480으로 설정되므로 `1080p30`을 지정합니다.
+
+```bash
+imx219-init.sh 1080p30
+v4l2-ctl -d /dev/video0 --get-fmt-video
+gst-inspect-1.0 omxh264enc
+gst-inspect-1.0 h264parse
+```
+
+출력에서 1920×1080과 NV12를 확인합니다. 두 GStreamer 요소는 각각
+`kv260-image.bb`의 `gstreamer1.0-omx`와 `gstreamer1.0-plugins-bad-videoparsersbad`가 제공합니다.
+
+### 2. Windows PC에서 먼저 수신 시작
+
+GStreamer와 `avdec_h264`가 설치된 PC의 PowerShell에서 실행합니다.
+필요하면 Windows 방화벽에서 해당 네트워크의 UDP 5000 수신을 허용합니다.
+
+```powershell
+gst-launch-1.0 -v `
+    udpsrc port=5000 buffer-size=4194304 `
+    caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96" ! `
+    rtpjitterbuffer latency=200 ! `
+    rtph264depay ! `
+    h264parse ! `
+    avdec_h264 ! `
+    videoconvert ! `
+    autovideosink sync=false
+```
+
+### 3. KV260에서 실시간 송신
+
+`host`에 수신 PC의 IPv4 주소를 지정합니다. 이 이미지의 Xilinx OMX 인코더에서
+`target-bitrate` 단위는 Kbps이므로 `4000`은 4 Mbps입니다.
+
+```bash
+gst-launch-1.0 -e \
+    v4l2src device=/dev/video0 ! \
+    'video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1' ! \
+    omxh264enc control-rate=constant target-bitrate=4000 ! \
+    h264parse ! \
+    rtph264pay config-interval=1 pt=96 mtu=1200 ! \
+    udpsink host=192.168.0.100 port=5000 sync=false async=false
+```
+
+송수신을 종료하려면 각 터미널에서 Ctrl+C를 누릅니다.
+
+### 화면이 깨질 때 로컬 녹화로 비교
+
+실시간 송신을 종료하고 KV260에서 같은 인코더 설정으로 300프레임을 저장합니다.
+30 fps 기준 약 10초이며 기존 파일이 있으면 덮어씁니다.
+
+```bash
+gst-launch-1.0 -e \
+    v4l2src device=/dev/video0 num-buffers=300 ! \
+    'video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1' ! \
+    omxh264enc control-rate=constant target-bitrate=4000 ! \
+    h264parse ! 'video/x-h264,stream-format=byte-stream' ! \
+    filesink location=/tmp/test_4M.h264
+```
+
+파일을 PC로 복사해 VLC 등으로 재생합니다. 파일이 깨끗하고 실시간 화면만 깨지면
+송수신 포트, 패킷 손실, 수신 버퍼를 먼저 확인합니다. 파일에서도 같은 현상이 보이면
+압축 전 NV12 원본과 비교해 카메라 노이즈와 인코딩 손실을 구분합니다.

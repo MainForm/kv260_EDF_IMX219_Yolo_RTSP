@@ -20,7 +20,7 @@ services:
     <<: *edf-common
     profiles: [build]
     environment:
-      BITBAKE_TARGET: ${BITBAKE_TARGET:-edf-linux-disk-image-kria}
+      BITBAKE_TARGET: ${BITBAKE_TARGET:-kv260-image}
     command:
       - /bin/bash
       - -c
